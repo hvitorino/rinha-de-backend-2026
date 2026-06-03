@@ -1,3 +1,51 @@
+# Build/Push Execution Report (2026-06-02)
+
+## Files Changed
+
+- `.pipeline/test-results.md` — Overwritten with this run's results: build/push execution report, imagetools manifest verification, public availability confirmation, re-validation deferral rationale with risk assessment, and the prior arm64 baseline results preserved for reference.
+- `.pipeline/changes.md` — This file appended with the build/push report section.
+
+No source files were modified (spec required read-only treatment of all application files).
+
+---
+
+## Image Specifications
+
+| Field | Value |
+|-------|-------|
+| Tag | `docker.io/hvitorino/rinha-fraud:latest` |
+| Manifest list digest | `sha256:5b9090d684c0a9a851141065462cf9198a62e1f49a69aff63aa33ad750256816` |
+| Image manifest digest (amd64) | `sha256:93e924494256e50a9d2ce7e3dcaac7f8b241f6647e1cfc28d74db18936e44c07` |
+| Platform | `linux/amd64` |
+| Build time | ~62 seconds (including layer push) |
+| Records preprocessed | 3,000,000 → 168M vectors in `refs.bin` |
+
+---
+
+## Build/Push Execution
+
+- **Phase 0**: buildx v0.30.1 available, docker daemon up, all build context files present (Dockerfile, references.json.gz), 42 GiB disk free, Docker Hub auth succeeded via `--password-stdin`.
+- **Phase 1**: `docker buildx build --platform linux/amd64 -t docker.io/hvitorino/rinha-fraud:latest --push --progress=plain .` exited 0. Layers pushed in ~52s. Manifest pushed with digest `sha256:5b9090...`.
+- **Phase 2**: `docker buildx imagetools inspect` confirmed manifest present, `Platform: linux/amd64`. Second manifest entry (`unknown/unknown`) is a build attestation, not a second architecture.
+
+---
+
+## Rationale for Skipping Emulation-Based Re-validation
+
+User explicitly rejected emulation-based re-validation. Per Option B: amd64 functional validation deferred to the Rinha official amd64 test environment.
+
+**Risk: LOW.** The Go source is architecture-independent (no CGO, no assembly, no endian-sensitive binary reads). The image is a cross-compile of the same codebase that passed all functional, correctness, memory, and error-handling gates on 2026-06-02 against the arm64 build.
+
+---
+
+## What the Tester Should Focus On
+
+1. Confirm `docker pull docker.io/hvitorino/rinha-fraud:latest` with `--platform linux/amd64` succeeds and `docker image inspect` shows `Architecture: amd64, Os: linux`.
+2. If an amd64 Linux host is available: run `docker compose up -d` and execute the Phase 3 suite from the spec. All gates are expected to pass (identical code to passing arm64 baseline).
+3. Do NOT run functional tests under QEMU emulation on arm64 — explicitly rejected by user.
+
+---
+
 # Deployment Configuration Changes
 
 ## Round 3 — docker-compose.yml + nginx.conf

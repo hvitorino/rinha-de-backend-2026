@@ -1,451 +1,314 @@
-# Spec: Local docker-compose Validation (fraud-detection API)
+# Spec — Final Comprehensive Validation (Public amd64 Image)
 
-The Coder executes this end-to-end, captures results, and writes
-`.pipeline/test-results.md`. All paths absolute. Repo root:
-`/Users/hamonvitorino/workspace/rinha-de-backend-2026`.
-
----
-
-## OPEN QUESTIONS (read before executing)
-
-1. **Image availability.** `docker-compose.yml` pins
-   `image: docker.io/hvitorino/rinha-fraud:latest`. It is unknown whether this
-   tag exists locally or in the registry. DEFAULT DECISION for this spec:
-   build it locally and tag it with the exact name compose expects
-   (Build Strategy Option A below). This keeps `docker-compose.yml` UNMODIFIED
-   and is the most faithful to the real submission. Do NOT edit
-   `docker-compose.yml` unless Option A fails.
-
-2. **Latency target number.** The task asks to "record p99 as a scoring
-   reference" but gives no hard threshold. There is NO documented p99 pass/fail
-   bound. This spec treats latency as REPORT-ONLY (record p50/p95/p99), not a
-   pass/fail gate. Confirm if a hard p99 ceiling should be enforced.
-
-3. **Load tool availability.** The latency phase assumes `curl` (always
-   present) and optionally GNU `date`/`python3` for percentile math. macOS
-   `date` lacks `%N` nanoseconds. This spec uses `python3` for timing +
-   percentiles (present on the host) to avoid that gap. If `python3` is
-   unavailable, fall back to the `curl -w "%{time_total}"` method noted in
-   Phase 4.
+Goal: validate the complete fraud-detection API end-to-end against the public
+amd64 image `docker.io/hvitorino/rinha-fraud:latest` before creating the
+submission branch. The Coder executes every phase below in order and records
+results in `.pipeline/test-results.md` using the report format in section R.
 
 ---
 
-## Verified facts (from source — do not re-derive)
+## OPEN QUESTIONS (resolve before or during execution; record the answer used)
 
-- API binary listens on `:8080` (`cmd/api/main.go` line 64-65).
-- Routes (`cmd/api/main.go` lines 60-61):
-  - `GET /ready` -> 200, body `{"status":"ok"}` (lines 76-80).
-  - `POST /fraud-score` -> 200, body `{"approved":<bool>,"fraud_score":<number>}`
-    (struct `fraudResponse`, lines 33-36, 115-124).
-- Safe-default behavior (NO 5xx by design):
-  - Non-POST method -> 200 + `{"approved":true,"fraud_score":0.0}` (lines 91-95, 127-131).
-  - Malformed/undecodable JSON body -> 200 + same default (lines 101-106).
-  - Panic in handler -> recovered -> 200 + same default (lines 84-89).
-  - Server `ReadTimeout`/`WriteTimeout` = 2s (lines 66-67).
-- `approved = fraud_score < 0.6` (line 114). `fraud_score` is a float32.
-- LB: nginx on port 9999, upstream round-robins `api-1:8080` + `api-2:8080`,
-  keepalive 64 (`nginx.conf`). Host-exposed port = **9999** only
-  (`docker-compose.yml` line 6). api-1/api-2 ports are NOT host-published;
-  reach them only via the `lb` at `http://localhost:9999`.
-- Container resource limits (`docker-compose.yml`):
-  - `lb`: cpus 0.15, mem 16MB.
-  - `api-1`: cpus 0.425, mem 165MB.
-  - `api-2`: cpus 0.425, mem 165MB.
-  - Total ceiling: cpus 1.0, mem 346MB (<= 350MB target).
-- Build needs `resources/references.json.gz` (present) -> preprocessed to
-  `/data/refs.bin` in image stage `prep` (`Dockerfile` lines 1-7, 19).
-- Each API reads refs from `REFS_PATH=/data/refs.bin` (compose env;
-  `cmd/api/main.go` lines 46-49).
-- `resources/example-payloads.json` is a JSON array of 51 objects. Each object
-  is itself a full fraud-score request payload (has `id`, `transaction`,
-  `customer`, `merchant`, `terminal`, `last_transaction`). POST each object
-  AS-IS to `/fraud-score`.
-
-NOTE on `deploy.resources.limits`: these are Compose-spec (Swarm) keys. With
-plain `docker compose up` (non-Swarm) they are honored by Compose v2 on Docker
-Desktop as container limits, but verify enforcement in Phase 5 via `docker
-stats` (the real check) rather than trusting the config alone.
+1. **Load intensity (phase 5).** Plan assumes **200 requests, concurrency 10**
+   against `POST /fraud-score` via the LB on `:9999`. Confirm this is enough
+   to be meaningful but not so heavy it skews latency on the arm64-emulated
+   host. If unsure, run as specified.
+2. **Latency targets.** No hard p95/p99 thresholds are mandated by the task.
+   Treat latency as **informational** (record p50/p95/p99), not pass/fail —
+   EXCEPT the hard gate: zero non-200 responses and zero 5xx.
+3. **Host architecture.** Host is **arm64 (Apple Silicon)**; the image is
+   `linux/amd64` and runs under emulation. Latency numbers are NOT comparable
+   to the official amd64 grading host — label them "emulated, indicative only".
+4. **Readiness probe path.** `/ready` is served by the Go API on `:8080` and
+   proxied by nginx on `:9999`. Poll `http://localhost:9999/ready`. nginx
+   proxies `location /` to the upstream, so `/ready` is forwarded. If `:9999`
+   is not ready, fall back to per-container `:8080` only for diagnosis, not as
+   the pass criterion.
+5. **`approved` contract & floating point.** Response `fraud_score` is one of
+   `{0.0,0.2,0.4,0.6,0.8,1.0}`. The contract is `approved == (fraud_score < 0.6)`.
+   Compare after rounding: `approved == (round(fraud_score,4) < 0.6)`. `0.6`
+   itself must yield `approved=false`.
 
 ---
 
-## Files
+## Reference facts (verified from source; do not re-derive)
 
-- READ-ONLY (do not modify): `docker-compose.yml`, `nginx.conf`, `Dockerfile`,
-  `cmd/api/main.go`, `resources/example-payloads.json`.
-- CREATE: `.pipeline/test-results.md` (the report — see Phase 6).
-- TEMP (delete after run, do NOT commit): `/tmp/rinha-test/` scratch dir for
-  per-request bodies, timing samples, raw stats.
-
-Do NOT commit anything in this phase. This is validation only.
-
----
-
-## Build Strategy
-
-Pick the first that applies.
-
-- **Option A (DEFAULT): build locally, tag as compose expects.**
-  ```bash
-  cd /Users/hamonvitorino/workspace/rinha-de-backend-2026
-  docker build -t docker.io/hvitorino/rinha-fraud:latest .
-  ```
-  Leaves `docker-compose.yml` untouched; `up` then uses the freshly built
-  local image (Docker resolves the local tag first; it will not pull if the
-  tag exists locally).
-
-- **Option B (only if A fails to build / you must avoid building the full
-  image now): temporarily switch compose to `build: .`.** Make an in-place
-  COPY, do not edit the original:
-  ```bash
-  cp docker-compose.yml /tmp/rinha-test/docker-compose.local.yml
-  # In the copy, for BOTH api-1 and api-2, replace the line
-  #   image: docker.io/hvitorino/rinha-fraud:latest
-  # with
-  #   build: .
-  # then run all compose commands with: -f /tmp/rinha-test/docker-compose.local.yml
-  ```
-  Keep `lb` as-is (`image: nginx:1.27-alpine`).
-
-- **Option C: skip build.** Only if `docker image inspect
-  docker.io/hvitorino/rinha-fraud:latest` already succeeds (image present
-  locally). Then go straight to startup.
-
-Decision logic at runtime:
-```bash
-if docker image inspect docker.io/hvitorino/rinha-fraud:latest >/dev/null 2>&1; then
-  echo "image present -> Option C"
-else
-  echo "image missing -> Option A (build)"
-fi
-```
+- API listens on `:8080`; nginx LB listens on `:9999` and round-robins to
+  `api-1:8080` and `api-2:8080`. External traffic uses `:9999`.
+  Source: `nginx.conf`, `cmd/api/main.go`, `docker-compose.yml`.
+- `docker-compose.yml` already pins `docker.io/hvitorino/rinha-fraud:latest`
+  for both `api-1` and `api-2`. Do NOT edit it.
+- Memory limits in compose: `api-1`=165MB, `api-2`=165MB, `lb`=16MB.
+- Routes: only `/ready` and `/fraud-score` are registered on the mux. Any other
+  path falls through Go's default ServeMux → **404**. Source: `cmd/api/main.go`.
+- `/fraud-score` returns **200 + safe default** `{"approved":true,"fraud_score":0.0}`
+  for: non-POST method, malformed JSON, empty body, and any panic (recovered).
+  It never returns 5xx by design. Source: `handleFraudScore`, `writeDefault`.
+- Response struct: `{"approved":bool,"fraud_score":float}` with
+  `approved = score < 0.6`. Source: `fraudResponse`, `handleFraudScore`.
+- `resources/example-payloads.json` contains **50 payload objects** (100 `"id":`
+  occurrences = 50 top-level `id` + 50 `merchant.id`). Use all 50.
+- Go unit tests live in `internal/vectorize/vectorize_test.go` (7 test funcs)
+  and `internal/search/search_test.go` (6 test funcs) = **13 test functions**.
 
 ---
 
-## Phase 0 — Preconditions (abort run if any FAILS)
+## Phase 1 — Go unit tests
+
+Run from repo root:
 
 ```bash
 cd /Users/hamonvitorino/workspace/rinha-de-backend-2026
-mkdir -p /tmp/rinha-test
-
-docker --version            # FAIL if docker not found
-docker compose version      # FAIL if compose v2 not found (note: "docker compose", not "docker-compose")
-docker info >/dev/null 2>&1 && echo "daemon up" || echo "FAIL: docker daemon not running"
-
-test -f docker-compose.yml && echo "compose file ok" || echo "FAIL: no compose file"
-test -f nginx.conf && echo "nginx ok" || echo "FAIL: no nginx.conf"
-test -f resources/example-payloads.json && echo "payloads ok" || echo "FAIL: no payloads"
-test -f resources/references.json.gz && echo "refs ok" || echo "FAIL: no references.json.gz (build will fail)"
-
-# Config validity (parses + interpolates compose file)
-docker compose config >/dev/null && echo "compose config valid" || echo "FAIL: compose config invalid"
+go test ./... -count=1 -v
 ```
 
-If `docker compose version` fails but legacy `docker-compose version` works,
-substitute `docker-compose` for `docker compose` in ALL later commands and note
-it in the report. If the daemon is down, ABORT and report — nothing else can run.
+Test inventory (must ALL pass):
+- vectorize: `TestLegitimateAnchor`, `TestFraudAnchor`, `TestClamp`,
+  `TestAvgAmountZero`, `TestMCCFallback`, `TestVectorizeMalformedLastTxTimestamp`,
+  `TestKnownMerchants`.
+- search: `TestScanKNNMatchesBruteForce`, `TestDecisionBoundary`,
+  `TestFraudScoreRange`, `TestScanKNNTieBoundaryFuzz`, `TestScanKNNExplicitTie`,
+  `TestIndexFraudScoreCrossBucket`.
+
+Pass criteria: exit code 0, `ok` for both `internal/vectorize` and
+`internal/search`, 13/13 functions PASS, no `FAIL`/`panic`.
+Fail action: capture full `go test` output, stop the pipeline, report which
+test failed and its diff. Do NOT proceed to later phases on unit-test failure.
 
 ---
 
-## Phase 1 — Build (conditional) + Startup
+## Phase 2 — Bring up stack with the public amd64 image
 
 ```bash
 cd /Users/hamonvitorino/workspace/rinha-de-backend-2026
-
-# Clean any prior run first (idempotent)
-docker compose down --remove-orphans 2>/dev/null
-
-# Build per Build Strategy (Option A default)
-if ! docker image inspect docker.io/hvitorino/rinha-fraud:latest >/dev/null 2>&1; then
-  docker build -t docker.io/hvitorino/rinha-fraud:latest . | tail -20
-fi
-
-# Start detached
+docker compose pull            # force-pull latest from Docker Hub
 docker compose up -d
+```
 
-# Confirm three containers exist and are running
+Readiness wait (poll, do not sleep-and-hope):
+
+```bash
+for i in $(seq 1 60); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9999/ready)
+  if [ "$code" = "200" ]; then echo "ready after ${i}s"; break; fi
+  sleep 1
+done
+```
+
+Verify all three containers are `running`:
+
+```bash
 docker compose ps
 ```
 
-Expected: `lb`, `api-1`, `api-2` all `running`/`Up`. If any is `exited`/
-`restarting`, capture logs immediately:
-```bash
-docker compose logs api-1 --tail 50
-docker compose logs api-2 --tail 50
-docker compose logs lb --tail 50
-```
-A common failure is api containers exiting because refs failed to load — the
-log line to look for is `refs loaded: count=<N>` (success) vs
-`failed to load refs` (fail -> record as FAIL, abort remaining phases).
-
-### Network connectivity check (services see each other)
-
-```bash
-# lb must resolve/reach api upstreams on the bridge network
-docker compose exec lb wget -qO- http://api-1:8080/ready ; echo
-docker compose exec lb wget -qO- http://api-2:8080/ready ; echo
-```
-(nginx:alpine has `wget`, not `curl`.) Expect `{"status":"ok"}` from each.
-If `wget` is absent in the lb image, skip this sub-check and rely on Phase 2
-(an end-to-end 200 through the LB already proves connectivity).
+Pass criteria:
+- `docker compose pull` succeeds and reports the amd64 image (record the
+  resolved digest; it should match the one in test-results.md history,
+  `sha256:5b9090...` unless rebuilt).
+- `/ready` returns `200` with body `{"status":"ok"}` within 60s.
+- `docker compose ps` shows `lb`, `api-1`, `api-2` all up.
+Fail action: dump `docker compose logs api-1 api-2 lb`, stop, report.
 
 ---
 
-## Phase 2 — Readiness gate (poll /ready, max 30s)
+## Phase 3 — Endpoint contract validation (single requests)
 
+3a. `/ready`:
 ```bash
-ready=0
-for i in $(seq 1 30); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9999/ready)
-  if [ "$code" = "200" ]; then ready=1; echo "ready after ${i}s"; break; fi
-  sleep 1
-done
-[ "$ready" = "1" ] && echo "READY PASS" || echo "READY FAIL (timeout 30s)"
-curl -s http://localhost:9999/ready ; echo   # expect {"status":"ok"}
+curl -s -w '\n%{http_code}\n' http://localhost:9999/ready
 ```
+Expect body `{"status":"ok"}` and status `200`.
 
-PASS: HTTP 200 within 30s. FAIL: timeout -> abort Phases 3-5, still run
-cleanup, report FAIL.
+3b. `/fraud-score` valid payload (smoke payload):
+```bash
+curl -s -w '\n%{http_code}\n' -X POST http://localhost:9999/fraud-score \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"tx-smoke","transaction":{"amount":384.88,"installments":3,"requested_at":"2026-03-11T20:23:35Z"},"customer":{"avg_amount":769.76,"tx_count_24h":3,"known_merchants":["MERC-009","MERC-001"]},"merchant":{"id":"MERC-001","mcc":"5912","avg_amount":298.95},"terminal":{"is_online":false,"card_present":true,"km_from_home":13.71},"last_transaction":{"timestamp":"2026-03-11T14:58:35Z","km_from_current":18.86}}'
+```
+Expect: status `200`; JSON with keys `approved` (bool) and `fraud_score`
+(number in `{0.0,0.2,0.4,0.6,0.8,1.0}`); and `approved == (fraud_score < 0.6)`.
+
+Pass criteria: both sub-checks pass, contract holds.
 
 ---
 
-## Phase 3 — Load example payloads
+## Phase 4 — All 50 example payloads
 
-Extract each array element into its own file for per-request POSTs. Use the
-host (jq if present, else python3 — python3 is the reliable fallback):
+Iterate every object in `resources/example-payloads.json`, POST each to
+`http://localhost:9999/fraud-score`, and assert per-response:
+- HTTP status `200`
+- body parses as JSON
+- `approved` is a boolean, `fraud_score` is a number in the valid set
+- contract: `approved == (round(fraud_score,4) < 0.6)`
 
-```bash
-python3 - <<'PY'
-import json, os
-src="/Users/hamonvitorino/workspace/rinha-de-backend-2026/resources/example-payloads.json"
-out="/tmp/rinha-test/payloads"
-os.makedirs(out, exist_ok=True)
-data=json.load(open(src))
-for i,obj in enumerate(data):
-    json.dump(obj, open(f"{out}/{i:03d}.json","w"))
-print("wrote", len(data), "payloads to", out)
-PY
-```
+Driver — scratch file `.pipeline/scratch/validate_payloads.py`:
 
-The file has 51 payloads. The task requires testing 5-10 in Phase 4's
-correctness pass; use the FIRST 10 (`000.json`..`009.json`) for the
-correctness/format assertions, and ALL 51 cycled for the latency load
-(Phase 4). Both are derived from the same set.
-
----
-
-## Phase 4 — Correctness + latency
-
-### 4a. Correctness (first 10 payloads through the LB)
-
-For each of `000.json`..`009.json`:
-```bash
-for f in /tmp/rinha-test/payloads/00*.json; do
-  resp=$(curl -s -w '\n%{http_code}' -X POST \
-    -H 'Content-Type: application/json' \
-    --data-binary @"$f" http://localhost:9999/fraud-score)
-  body=$(printf '%s' "$resp" | sed '$d')
-  code=$(printf '%s' "$resp" | tail -1)
-  echo "$f -> $code $body"
-done
-```
-ASSERT per response:
-- HTTP code == 200.
-- Body parses as JSON with EXACTLY keys `approved` (bool) and `fraud_score`
-  (number).
-- `fraud_score` in `[0.0, 1.0]` (search returns a normalized score; out of
-  this range = anomaly to flag in report).
-- `approved == (fraud_score < 0.6)` — cross-check the documented rule.
-Record any mismatch as a correctness failure (not a 5xx, but a contract break).
-
-### 4b. Latency (>= 100 sequential requests, measured at the LB)
-
-Use python3 for monotonic timing + percentiles (avoids macOS `date %N` gap):
-
-```bash
-python3 - <<'PY'
-import json, os, time, urllib.request, glob
-url="http://localhost:9999/fraud-score"
-files=sorted(glob.glob("/tmp/rinha-test/payloads/*.json"))
-bodies=[open(f,'rb').read() for f in files]
-N=200  # >=100; cycles through the 51 payloads
-lat=[]; errors=0; codes={}
-for i in range(N):
-    data=bodies[i % len(bodies)]
-    req=urllib.request.Request(url, data=data,
-        headers={'Content-Type':'application/json'}, method='POST')
-    t0=time.perf_counter()
+```python
+import json, urllib.request, sys
+VALID = {0.0,0.2,0.4,0.6,0.8,1.0}
+payloads = json.load(open("resources/example-payloads.json"))
+assert len(payloads) == 50, f"expected 50 payloads, got {len(payloads)}"
+fails = []
+for i, p in enumerate(payloads):
+    body = json.dumps(p).encode()
+    req = urllib.request.Request(
+        "http://localhost:9999/fraud-score", data=body,
+        headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            code=r.getcode(); r.read()
-    except urllib.error.HTTPError as e:
-        code=e.code
-    except Exception:
-        code=0; errors+=1
-    dt=(time.perf_counter()-t0)*1000.0
-    lat.append(dt); codes[code]=codes.get(code,0)+1
-lat.sort()
-def pct(p): 
-    import math; k=max(0,min(len(lat)-1,int(round((p/100)*len(lat))-1))); return lat[k]
-fivexx=sum(v for c,v in codes.items() if 500<=c<600)
-res={"count":N,"p50_ms":round(pct(50),2),"p95_ms":round(pct(95),2),
-     "p99_ms":round(pct(99),2),"max_ms":round(lat[-1],2),
-     "status_codes":codes,"transport_errors":errors,"http_5xx":fivexx}
-json.dump(res, open("/tmp/rinha-test/latency.json","w"), indent=2)
-print(json.dumps(res, indent=2))
-PY
+        r = urllib.request.urlopen(req, timeout=10)
+        code, data = r.status, json.loads(r.read())
+    except Exception as e:
+        fails.append((i, "exception", str(e))); continue
+    score = round(float(data["fraud_score"]), 4)
+    if code != 200: fails.append((i, "status", code))
+    elif not isinstance(data["approved"], bool): fails.append((i, "approved-type", data))
+    elif score not in VALID: fails.append((i, "score-set", score))
+    elif data["approved"] != (score < 0.6): fails.append((i, "contract", data))
+print(f"{len(payloads)-len(fails)}/{len(payloads)} OK")
+for f in fails: print("FAIL", f)
+sys.exit(1 if fails else 0)
 ```
 
-Fallback if python3 unavailable — loop curl, sum `%{time_total}`, compute
-percentiles with `sort -n` + `awk`:
-```bash
-for i in $(seq 1 100); do
-  f=/tmp/rinha-test/payloads/$(printf '%03d' $((i % 51))).json
-  curl -s -o /dev/null -w '%{time_total} %{http_code}\n' -X POST \
-    -H 'Content-Type: application/json' --data-binary @"$f" \
-    http://localhost:9999/fraud-score
-done | tee /tmp/rinha-test/raw-latency.txt
-```
-
-RECORD p50/p95/p99 (report-only per OPEN QUESTION 2). COUNT any 5xx.
+Pass criteria: 50/50 OK, exit 0.
 
 ---
 
-## Phase 5 — Resource usage (under load)
+## Phase 5 — Latency sampling under load
 
-Capture `docker stats` WHILE a load is running so numbers are realistic.
-Two-terminal pattern, run sequentially from one shell:
+Send **200 requests at concurrency 10** to `POST /fraud-score` (cycle through
+the 50 example payloads). Capture per-request wall-clock latency and compute
+p50/p95/p99 and max. Count any non-200.
+
+Driver — scratch file `.pipeline/scratch/load_latency.py`, stdlib only,
+`ThreadPoolExecutor(max_workers=10)`, 200 total requests, record
+`time.perf_counter` deltas in ms; print count, errors (non-200), p50, p95,
+p99, max.
+
+Pass criteria (HARD): **0 non-200 responses, 0 5xx**.
+Latency: informational only (record values). Flag p99 > 1000ms as a NOTE given
+emulation, not a failure.
+
+---
+
+## Phase 6 — Resource monitoring (memory / CPU)
+
+Methodology: run `docker stats` sampling **concurrently with phase 5 load**.
+Use a non-blocking snapshot loop so it can run alongside the load driver:
 
 ```bash
-# Background a 30s load generator
-( end=$((SECONDS+30)); while [ $SECONDS -lt $end ]; do
-    for f in /tmp/rinha-test/payloads/00*.json; do
-      curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-        --data-binary @"$f" http://localhost:9999/fraud-score
-    done
-  done ) &
-LOADPID=$!
-
-# Sample stats ~ every 2s for 30s
-for i in $(seq 1 15); do
+# Run this in the background WHILE phase 5 load is in flight; sample ~10 times.
+for i in $(seq 1 10); do
   docker stats --no-stream --format \
-    '{{.Name}} {{.MemUsage}} {{.CPUPerc}}' lb api-1 api-2 \
-    | tee -a /tmp/rinha-test/stats.txt
-  echo "---" >> /tmp/rinha-test/stats.txt
-  sleep 2
-done
-wait $LOADPID 2>/dev/null
+    '{{.Name}} {{.MemUsage}} {{.MemPerc}} {{.CPUPerc}}' \
+    api-1 api-2 lb
+  echo '---'
+  sleep 1
+done | tee .pipeline/scratch/docker-stats.log
 ```
 
-From `/tmp/rinha-test/stats.txt`, extract the PEAK MemUsage (first number,
-before `/`) and PEAK CPUPerc per container. `MemUsage` format is
-`<used> / <limit>`; parse the used side. Convert MiB/MB consistently
-(docker reports MiB; 165MB limit ~= 157.4MiB — note units in the report and
-compare against the configured limit shown in the `/ <limit>` field too).
+Parse the MAX MemUsage observed per container across all samples.
 
-THRESHOLDS (the real gate):
-- api-1 peak mem < 165MB.
-- api-2 peak mem < 165MB.
-- lb peak mem < 16MB.
-- Sum(api-1, api-2, lb) peak mem <= 350MB.
-- Total CPU (sum of CPUPerc / 100) <= 1.0 cores at peak.
-
-Also confirm the `/ <limit>` column shows the configured limits (proves
-limits were applied at all). If the limit column shows the HOST total memory
-instead of 165MB, then `deploy.resources.limits` was NOT enforced — record
-this as a config WARNING (common with non-Swarm compose) and report the raw
-usage anyway.
+Pass criteria:
+- `api-1` peak memory `< 165MB`
+- `api-2` peak memory `< 165MB`
+- `api-1 + api-2` summed peaks `< 350MB`
+- CPU "reasonable": each api container `<= ~42.5%` of a single core under load
+  is expected given `cpus: 0.425`; transient spikes acceptable. Record peak CPU%
+  but treat CPU as informational unless a container is pinned at limit AND
+  failing latency.
+Fail action: if any api container peak memory `>= 165MB`, report the sample and
+container; this is a hard fail (would OOM under compose limit).
 
 ---
 
-## Phase 6 — Report
+## Phase 7 — Error handling
 
-Write `.pipeline/test-results.md` containing, in this order:
-1. Run metadata: date, branch, build strategy used (A/B/C), image id
-   (`docker image inspect -f '{{.Id}}'`), `docker compose version`.
-2. Phase results table: Phase 0-5, each PASS/FAIL/WARN with one-line evidence.
-3. Endpoint correctness: the 10-payload table (`file -> code, approved,
-   fraud_score`), plus the contract assertions outcome.
-4. Latency: p50/p95/p99/max ms, request count, status-code histogram, 5xx
-   count (from `/tmp/rinha-test/latency.json`).
-5. Resource usage: peak mem + peak CPU per container, total mem, total CPU,
-   each vs its threshold (PASS/FAIL), and the limit-enforcement note.
-6. Error handling results (Phase 7 below).
-7. Overall verdict: PASS or FAIL with the deciding criteria listed.
+Run each and assert the expected behavior. Per source, the API never returns
+5xx; malformed/empty/wrong-method all return 200 + safe default.
 
----
+| # | Request | Expected |
+|---|---------|----------|
+| 7a | `POST /fraud-score` body `{not json` | `200` + `{"approved":true,"fraud_score":0.0}` |
+| 7b | `POST /fraud-score` empty body | `200` + safe default |
+| 7c | `GET /fraud-score` (wrong method) | `200` + safe default |
+| 7d | `GET /does-not-exist` (unknown route) | `404` |
+| 7e | repeat 7a–7d ×5 | zero `5xx` across all |
 
-## Phase 7 — Error handling (no 5xx, graceful defaults)
-
-Run these AFTER the main phases (server still up), record code + body:
-
+Commands:
 ```bash
-# 7a. Malformed JSON body -> expect 200 + {"approved":true,"fraud_score":0.0}
-curl -s -w '\n%{http_code}\n' -X POST -H 'Content-Type: application/json' \
-  --data-binary 'not json at all' http://localhost:9999/fraud-score
-
-# 7b. Empty body -> expect 200 + default
-curl -s -w '\n%{http_code}\n' -X POST -H 'Content-Type: application/json' \
-  --data-binary '' http://localhost:9999/fraud-score
-
-# 7c. Wrong method (GET on /fraud-score) -> expect 200 + default
-curl -s -w '\n%{http_code}\n' http://localhost:9999/fraud-score
-
-# 7d. Partial/incomplete JSON (valid JSON, missing fields) -> expect 200, valid response
-curl -s -w '\n%{http_code}\n' -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"id":"x"}' http://localhost:9999/fraud-score
-
-# 7e. Unknown route -> nginx/api 404 is acceptable (NOT a 5xx)
-curl -s -o /dev/null -w '%{http_code}\n' http://localhost:9999/nope
+curl -s -o /dev/null -w '7a %{http_code}\n' -X POST http://localhost:9999/fraud-score -H 'Content-Type: application/json' -d '{not json'
+curl -s -o /dev/null -w '7b %{http_code}\n' -X POST http://localhost:9999/fraud-score -H 'Content-Type: application/json' -d ''
+curl -s -o /dev/null -w '7c %{http_code}\n' http://localhost:9999/fraud-score
+curl -s -o /dev/null -w '7d %{http_code}\n' http://localhost:9999/does-not-exist
 ```
+Also verify 7a and 7b bodies equal the safe default.
 
-ASSERT for 7a-7d: HTTP code is 200 (never 5xx); body is valid JSON. 7a/7b/7c
-must return the safe default `{"approved":true,"fraud_score":0.0}` (per source
-lines 127-131). For 7e a 404 is fine; a 5xx is a FAIL. Any 5xx anywhere across
-Phases 2-7 = overall FAIL.
+Pass criteria: 7a/7b/7c = 200 (7a/7b body = safe default), 7d = 404, no 5xx
+anywhere in phases 3–7.
 
 ---
 
-## Cleanup (always run, even on failure)
+## Phase 8 — Cleanup
 
 ```bash
 cd /Users/hamonvitorino/workspace/rinha-de-backend-2026
-docker compose down --remove-orphans
-rm -rf /tmp/rinha-test
-# Do NOT remove the built image unless asked; leave it for reuse.
+docker compose down
+rm -rf .pipeline/scratch
 ```
 
----
-
-## Pass / Fail criteria (overall verdict)
-
-PASS requires ALL of:
-- Phase 0 preconditions ok; Phase 1 all three services running; refs loaded.
-- Phase 2 `/ready` -> 200 within 30s.
-- Phase 4a: all 10 payloads -> 200 with valid `{"approved":bool,
-  "fraud_score":number}`; `approved == fraud_score < 0.6` holds.
-- Phase 5: api-1 mem < 165MB, api-2 mem < 165MB, total mem <= 350MB,
-  total CPU <= 1.0.
-- No 5xx across Phases 2-7.
-- Phase 7: malformed/empty/wrong-method -> 200 + safe default.
-
-FAIL if ANY of:
-- Docker daemon down, or any service fails to start / keeps restarting.
-- `/ready` not 200 within 30s.
-- Any `/fraud-score` 5xx, or any 5xx in error-handling tests.
-- Memory exceeds a per-container or total limit.
-- Total CPU exceeds 1.0 cores at peak.
-- Response body breaks the `{approved, fraud_score}` contract.
-
-WARN (record, does NOT fail the run by itself):
-- p50/p95/p99 latency (report-only — see OPEN QUESTION 2).
-- `deploy.resources.limits` not enforced by non-Swarm compose (note it).
+Pass criteria: `docker compose down` removes `lb`, `api-1`, `api-2`; no stray
+containers (`docker compose ps` empty); scratch files removed. Do NOT delete
+`.pipeline/test-results.md` or any tracked file.
 
 ---
 
-## Pattern references
+## R. Report format — append to `.pipeline/test-results.md`
 
-- Endpoint contract + safe-default behavior: `cmd/api/main.go`
-  (handlers lines 76-131).
-- Topology / ports / limits to honor: `docker-compose.yml` + `nginx.conf`.
-- Report file format/location precedent: existing `.pipeline/test-results.md`
-  (match its heading style; overwrite it with this run's results).
+Add a new top-level section `## Final Comprehensive Validation` containing:
+
+1. **Run metadata**: date/time (UTC), branch, host arch (arm64), image digest
+   resolved by `docker compose pull`, docker + compose versions.
+2. **Phase 1 — Unit tests**: pass/fail per package, 13/13 count, raw `ok` lines.
+3. **Phase 2 — Stack up**: pull digest, time-to-ready (seconds),
+   `docker compose ps` table.
+4. **Phase 3 — Contract**: `/ready` body+code; `/fraud-score` sample response +
+   contract check result.
+5. **Phase 4 — 50 payloads**: `N/50 OK`, list any failures with index+reason.
+6. **Phase 5 — Latency**: requests, concurrency, non-200 count, p50/p95/p99/max
+   (ms), labeled "emulated, indicative only".
+7. **Phase 6 — Resources**: per-container peak MemUsage (MB) + MemPerc + peak
+   CPU%; explicit PASS/FAIL vs 165MB / 350MB gates.
+8. **Phase 7 — Error handling**: table of 7a–7e with observed codes/bodies;
+   "no 5xx observed" statement.
+9. **Phase 8 — Cleanup**: confirmation containers/scratch removed.
+10. **Overall verdict**: GO / NO-GO for submission branch, with one-line
+    rationale.
+
+---
+
+## Hard pass/fail gates (summary)
+
+GO requires ALL of:
+- 13/13 Go unit tests pass.
+- `/ready` returns 200 `{"status":"ok"}`; all 3 containers up.
+- 50/50 example payloads return 200 + valid JSON + `approved` contract holds.
+- 0 non-200 and 0 5xx across the 200-request load and all error-handling cases.
+- api-1 and api-2 peak memory each < 165MB; combined < 350MB.
+- Error handling: 7a/7b/7c = 200 (safe default), 7d = 404.
+- Cleanup completed.
+
+Latency p50/p95/p99 are informational (record, do not gate).
+NO-GO if any hard gate above fails.
+
+## Files referenced (read-only; do not modify unless a phase says so)
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/docker-compose.yml`
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/nginx.conf`
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/cmd/api/main.go`
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/internal/vectorize/vectorize_test.go`
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/internal/search/search_test.go`
+- `/Users/hamonvitorino/workspace/rinha-de-backend-2026/resources/example-payloads.json`
+
+## Scratch files to create (and delete in phase 8)
+- `.pipeline/scratch/validate_payloads.py`
+- `.pipeline/scratch/load_latency.py`
+- `.pipeline/scratch/docker-stats.log`
