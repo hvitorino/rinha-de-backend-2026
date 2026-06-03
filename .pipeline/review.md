@@ -1,46 +1,84 @@
-# Final Code Review — Round 2 Fix Validation (Issues 1–6)
+# Final Review — Local Testing Phase (fraud-detection API)
 
-Reviewer: senior reviewer (read-only). Scope: the 6 implemented fixes on
-`feat/full-implementation` against `.pipeline/plan.md`. All files currently untracked.
+Branch: `feat/full-implementation`
+Reviewer posture: read-only, last line of defense. Green local tests verified
+against the actual built artifact and source.
 
-Verified independently: `go build ./...` ✅, `go vet ./...` ✅ (no issues),
-`go test ./...` ✅ (13/13 pass). Plus an independent 25,000-iteration fuzz
-(heavy 2-value tie pressure + continuous) against a stable `(dist, idx)` brute
-force: **0 mismatches**.
-
-## Verdict table
+## Summary table
 
 | Check | Status | Notes |
 |-------|--------|-------|
-| Issue 1 (OOM removal) | ✅ | `var refData *refs.Refs` global (main.go:26). No `BuildIndex` call in `main()`. Handler calls `search.FraudScore(refData.Vecs, refData.Labels, q, refData.Count)` over the mmap (main.go:112). No `Close()` on refData — mmap kept alive for process lifetime. `grep` confirms `BuildIndex`/`searchIndex` absent from request path. |
-| Issue 2 (tie-break logic) | ✅ | `neighbor` has `idx int` (search.go:131-135). Early-exit strict `d > worst` (search.go:151). Worst-slot via `(dist desc, idx desc)` (174-177). Replacement `d < w.dist \|\| (d == w.dist && i < w.idx)` (182). In-repo fuzz 0/200; my independent 25k-iter fuzz also 0 mismatches. `TestScanKNNExplicitTie` proves score==0.6. Golden anchors pass. |
-| Issue 3 (test coverage) | ✅ | Oracle now `sort.SliceStable` with `(dist asc, idx asc)` comparator (search_test.go:32-37). `TestScanKNNTieBoundaryFuzz` (200 iters, quantized {-1,0,0.25,0.5,1}, 8-40 rows), `TestScanKNNExplicitTie` (6 ties, score 0.6), `TestIndexFraudScoreCrossBucket` (counts 10/10, bucket isolation 1.0/0.0), `TestVectorizeMalformedLastTxTimestamp` all present and passing. Existing tests retained. |
-| Issue 4 (malformed ts) | ✅ | `vectorize.go:99-103`: parse failure sets both `out[5]=-1` and `out[6]=-1`. `out[6]` set from `KmFromCurrent` only on success path (107). Doc comment updated (53). Test asserts both -1 with km=500. |
-| Issue 5 (strconv.Atoi) | ✅ | `"strconv"` imported (main.go:14). GOMAXPROCS block uses `strconv.Atoi` (40-44). `grep` confirms no `parseInt`/`parseError` remain anywhere. Build clean, no unused symbols. |
-| Issue 6 (info.json) | ✅ | `hvitorino` in both `social` and `source-code-repo` (info.json:3-4). Matches changes.md "confirmed GitHub handle". |
-| Memory correctness | ✅ | Request path makes zero heap copy of the 171MB dataset; handler reads the mmap views directly. Only pooled `[14]float32` + `*Payload` + the fixed `[5]neighbor` stack array allocate. Heap attributable to refs ≈ 0; the 171MB lives in reclaimable file-backed pages. Structurally guaranteed to fit the 165MB cgroup (no anonymous full-dataset copy remains). |
-| Search correctness | ✅ | `scanKNN` provably equals stable `(dist asc, idx asc)` k-NN. The strict `d > worst` early-exit is a safe superset filter: `d` is a monotone sum of squares, so any row with final `d <= worst` never trips a mid-loop skip, and `d == worst` rows reach the index-aware test. Divergence 1.7% → 0% confirmed by two independent fuzzers. Both golden vectors unchanged. |
-| Data integrity | ✅ | Malformed timestamp now yields idx5==idx6==-1, identical to the nil branch. No OOD mixed (idx5=-1, idx6=real) vectors enter the search dataset. |
-| Code quality | ✅ | stdlib only (`go.mod` has no requires; mmap via `syscall`/`unsafe`). No unused imports/symbols (build + vet clean). `BuildIndex`/`Index`/`NoHistCount`/`HasHistCount`/`(*Index).FraudScore` remain legitimately live via `TestIndexFraudScoreCrossBucket`. Doc comments accurate. Go vet clean. |
-| Spec adherence | ✅ | All 6 issues fixed exactly per `.pipeline/plan.md` (struct field, three coordinated scanKNN rules, oracle switch to SliceStable, the four new tests, vectorize idx6, strconv.Atoi, info.json). No unspecified or out-of-scope changes. Acceptance criteria in plan §"Acceptance criteria" all met. |
-| **Overall verdict** | ✅ APPROVED | Ready for docker-compose creation. |
+| Test completeness | ✅ | All phases (build, startup, /ready, 10-payload correctness, 200-sample latency, docker stats under load, 5 error-handling cases, cleanup) executed and recorded. |
+| Functional correctness | ✅ | /ready 200; all 10 payloads 200 with `{approved,fraud_score}`; `approved == (fraud_score < 0.6)` holds; matches `cmd/api/main.go` lines 91-131. Zero 5xx. |
+| Performance metrics | ✅ | p50 24ms / p95 50ms / p99 67ms / max 69ms, 0 errors. Report-only, all well under 1s. |
+| Resource compliance | ⚠️ | Mem results are excellent (api-1 ~11MB, api-2 ~11MB, lb ~2.9MB; limits enforced, `/165MiB` shown). BUT measured on an **arm64** image under emulation, not the amd64 image that will run in the official test. CPU sum ~66% — note CPU was NOT measured at saturation, only under a light sequential load. |
+| Reliability | ✅ | Malformed/empty/wrong-method → 200 + safe default; unknown route → 404; no panics, no restarts, no 5xx across phases 2-7. |
+| Deployment artifacts | ⚠️ | docker-compose.yml + nginx.conf match spec verbatim and are correct. Image dependencies (refs.bin baked at /data/refs.bin) present. BUT image-size narrative is inaccurate (see below) and the image arch is wrong. |
+| Submission readiness | ❌ | Two hard blockers: wrong image architecture and image not pushed/public. |
+| Known risks | ⚠️ | OOM risk validated as a non-issue (mmap is reclaimable, ~11MB RSS). Image-push correctly flagged as mandatory but is STILL UNDONE — and the only image that exists is arm64. |
+| **Overall verdict** | ❌ NOT READY | Local functional/perf behavior is correct, but the validated artifact is the wrong architecture and is not published. Must fix before official submission. |
 
-## VERDICT: SHIP
+## VERDICT: NEEDS WORK
 
-## Notes / observations (non-blocking, no action required)
+The code is correct and the local functional results are trustworthy *for what
+was tested*. The blockers are about the artifact, not the application logic.
 
-- The package-level `FraudScore` (the request path) does a full 3M-row scan
-  rather than the IVF bucket scan. This is the intended Issue 1 trade-off
-  (correctness/OOM over latency, ~2x scan). Latency must still be validated under
-  load when docker-compose exists; it is an acceptance-on-hardware item, not a
-  code defect. The IVF `Index` path remains available and correct if a future
-  memory-safe (offset-based) partition is wanted.
-- `refs.Load` does `defer f.Close()` on the *file descriptor* after mmap. This is
-  correct and standard — closing the fd does not unmap the region. The mmap is
-  only released via `(*Refs).Close()`, which `main` never calls. Good.
-- Independent verification beyond the in-repo suite: 20k heavy-tie + 5k
-  continuous fuzz iterations, all 0 mismatches vs stable brute force.
+## What must be fixed (and where)
 
-All fixes verified. Implementation is correct and ready for integration and
-docker-compose creation. The branch is stable and can be carried forward to
-finishing-a-development-branch.
+1. **BLOCKER — Image architecture is arm64, not linux/amd64.**
+   - `docker image inspect docker.io/hvitorino/rinha-fraud:latest` →
+     `Architecture=arm64`. The Rinha environment (ARCHITECTURE.md) requires
+     linux/amd64.
+   - Root cause: `Dockerfile` line 13 cross-compiles the Go binary
+     (`GOARCH=amd64`), but the final stage `FROM gcr.io/distroless/static-debian12`
+     (line 17) resolves to the host platform (arm64 on this Apple-Silicon host).
+     The result is an arm64-manifest image — the local test validated an image
+     that will NOT be the one running on the amd64 contest host.
+   - Fix: build/push with an explicit platform, e.g.
+     `docker buildx build --platform linux/amd64 -t docker.io/hvitorino/rinha-fraud:latest --push .`
+     Then **re-run** the local validation against the amd64 image (under
+     emulation) so the memory/latency numbers reflect the real artifact.
+     `Dockerfile`.
+
+2. **BLOCKER — Image is not published / not public.**
+   - `docker buildx imagetools inspect docker.io/hvitorino/rinha-fraud:latest` →
+     `repository does not exist or may require authorization`. The tag exists
+     ONLY locally (built 4 minutes before this review). The compose file pins
+     this exact tag; the official test will fail to pull it.
+   - Fix: push a public linux/amd64 image to Docker Hub under that exact tag,
+     then verify with `imagetools inspect` that it is pullable and amd64.
+     `docker-compose.yml` (api-1/api-2 `image:`).
+
+## What should be corrected in the report (non-blocking, accuracy)
+
+3. **Image-size claims are inaccurate.** `.pipeline/test-results.md` says
+   "245 MB ... refs.bin ~161 MB". Actual `docker history`: refs.bin layer =
+   **171 MB**, api binary = 5.03 MB. `docker image inspect .Size` = 63.5 MB
+   (Docker 29 content-size accounting). None of these is 245 MB. The number
+   should be restated from a real source (`docker history` sum ≈ 177 MB content)
+   rather than an estimate, and the "under 250 MB ceiling" gate re-derived.
+   `.pipeline/test-results.md` (Run Metadata + Build success gate).
+
+4. **Payload count mismatch.** `resources/example-payloads.json` contains **50**
+   objects; spec and report headers say "51". The latency section uses
+   `% len(bodies)` so the math is unaffected, but the "51 payloads" prose is
+   wrong. `.pipeline/spec.md`, `.pipeline/test-results.md`.
+
+## What is genuinely solid (do not re-litigate)
+
+- Application logic matches source exactly; the contract and safe-default
+  behavior are correct. Tests (`go test ./...`) pass: search + vectorize green.
+- The OOM concern from `changes.md` (171 MB mmap vs 165 MB cgroup) is
+  resolved: refs.bin is file-backed/reclaimable, measured RSS ~11 MB per API.
+  Alternative B bind-mount is not needed.
+- docker-compose.yml and nginx.conf are spec-faithful: ports (9999 ext only),
+  round-robin upstream, keepalive 64, `proxy_http_version 1.1` +
+  `Connection ""` pair, CPU 0.15+0.425+0.425=1.0, mem 16+165+165=346 MB.
+
+## Bottom line
+
+Green tests here are real but were run against the wrong-architecture,
+never-published image. Do NOT submit until an amd64 image is pushed publicly
+under `docker.io/hvitorino/rinha-fraud:latest` AND the local validation is
+re-run against that amd64 image. The compose/nginx configs and the application
+code are ship-ready; the artifact pipeline is not.

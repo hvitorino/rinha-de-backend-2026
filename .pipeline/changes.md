@@ -1,3 +1,74 @@
+# Deployment Configuration Changes
+
+## Round 3 — docker-compose.yml + nginx.conf
+
+All changes are on branch `feat/full-implementation`. Files are untracked — do NOT commit until `docker stats` validation passes.
+
+---
+
+### `/Users/hamonvitorino/workspace/rinha-de-backend-2026/docker-compose.yml` — Created
+
+Three services: `lb`, `api-1`, `api-2`.
+
+- `lb`: nginx:1.27-alpine, host port 9999:9999, mounts nginx.conf read-only, depends_on api-1 and api-2 (service_started). CPU 0.15, memory 16MB.
+- `api-1`: docker.io/hvitorino/rinha-fraud:latest, env GOMAXPROCS=1 + REFS_PATH=/data/refs.bin, no host ports. CPU 0.425, memory 165MB.
+- `api-2`: identical to api-1. CPU 0.425, memory 165MB.
+- Network: user-defined bridge named `app`. No network_mode:host, no privileged.
+
+### `/Users/hamonvitorino/workspace/rinha-de-backend-2026/nginx.conf` — Created
+
+Pure round-robin proxy.
+
+- `worker_processes 1` — matches sub-1-core LB budget.
+- `worker_connections 1024` — per user confirmation.
+- `access_log off` — per user confirmation; removes per-request disk I/O from hot path.
+- `error_log /dev/stderr warn` — errors still visible.
+- `upstream api` — round-robin (nginx default) across api-1:8080 and api-2:8080 with `keepalive 64`.
+- `location /` — `proxy_pass http://api`, `proxy_http_version 1.1`, `proxy_set_header Connection ""` — required pair for upstream keepalive to function.
+
+---
+
+## Resource Totals Verified
+
+| Service | CPU   | Memory |
+|---------|-------|--------|
+| lb      | 0.15  | 16MB   |
+| api-1   | 0.425 | 165MB  |
+| api-2   | 0.425 | 165MB  |
+| **Total** | **1.0** | **346MB** |
+
+CPU: 1.0 (== limit, does not exceed). Memory: 346MB (4MB under 350MB cap).
+
+---
+
+## Key Decisions
+
+1. **Image reference**: `docker.io/hvitorino/rinha-fraud:latest` confirmed by user. Must be public and linux/amd64. If tag changes, update both api-1 and api-2 `image:` fields identically.
+2. **No volume for refs.bin**: refs.bin is baked into the image at `/data/refs.bin` at build time. Both APIs read the same image layer. Risk: if cgroups fully fault in 171MB RSS per container against the 165MB limit it will OOM — see Validation Steps.
+3. **nginx optimizations enabled**: `access_log off` and `worker_connections 1024` per user confirmation. Remove `access_log off` only if debug logging is needed during a failing run.
+
+---
+
+## Validation Steps (Tester MUST run before submission)
+
+1. `docker compose up -d` from repo root. All three containers must reach running state with no OOM exits.
+2. `GET http://localhost:9999/ready` must return HTTP 200 (proxied through lb to both APIs).
+3. **`docker stats` is MANDATORY**. Run under realistic load and confirm:
+   - `lb` stays under 16MB RSS.
+   - `api-1` and `api-2` each stay under 165MB RSS.
+   - No OOM kills in `docker events` or container exit codes (non-zero).
+   - If either API exceeds 165MB: activate Alternative B — add `./refs.bin:/data/refs.bin:ro` bind-mount to both API services to force a single shared page-cache copy.
+4. `docker compose down` must clean up with no dangling volumes.
+
+---
+
+## Next Steps
+
+- After `docker stats` validation passes, copy `docker-compose.yml` and `nginx.conf` verbatim to the `submission` branch root (submission branch must contain only run files per SUBMISSION.md).
+- Verify `docker.io/hvitorino/rinha-fraud:latest` is public and linux/amd64 before finalizing the submission branch.
+
+---
+
 # Implementation Changes
 
 ## Round 2 — Bug Fixes (Issues 1–6)
